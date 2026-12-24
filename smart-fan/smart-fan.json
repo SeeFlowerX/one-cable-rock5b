@@ -1,0 +1,24 @@
+{
+  "poll_interval_sec": 1.0,
+  "nvme_temp_offset_c": 6.0,
+  "stop_below_c": 29.0,
+  "wake_above_c": 32.0,
+  "alpha_up": 0.50,
+  "alpha_down": 0.08,
+  "max_step_up_pct": 20.0,
+  "max_step_down_pct": 2.5,
+  "peak_hold_sec": 4.0,
+  "derivative_threshold_c_per_s": 0.8,
+  "derivative_gain_c": 2.5,
+  "derivative_max_lead_c": 10.0,
+  "c2c_5v_max_duty_pct": 65.0,
+  "curve": [
+    [32.0, 22.0],
+    [42.0, 30.0],
+    [50.0, 42.0],
+    [58.0, 56.0],
+    [66.0, 74.0],
+    [73.0, 90.0],
+    [78.0, 100.0]
+  ]
+}

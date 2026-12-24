@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+MODE="${1:-status}"
+FLAG="/run/rock5b-5v-c2c-mode"
+
+if [[ "$MODE" == "c2c" ]]; then
+    touch "$FLAG"
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [[ -d "$p" ]] || continue
+        echo schedutil > "$p/scaling_governor" 2>/dev/null || true
+        echo 1200000 > "$p/scaling_max_freq" 2>/dev/null || true
+    done
+    echo powersupersave > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    echo "[rock5b-power] Activated 5V C2C Safe Profile (<= 1.20 GHz, PCIe ASPM powersupersave)"
+elif [[ "$MODE" == "full" ]]; then
+    rm -f "$FLAG"
+    for c in /sys/devices/system/cpu/cpu[4-7]/online; do
+        [[ -e "$c" ]] && echo 1 > "$c" 2>/dev/null || true
+    done
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [[ -d "$p" ]] || continue
+        maxf="$(cat "$p/cpuinfo_max_freq" 2>/dev/null || echo 2400000)"
+        echo schedutil > "$p/scaling_governor" 2>/dev/null || true
+        echo "$maxf" > "$p/scaling_max_freq" 2>/dev/null || true
+    done
+    echo default > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    echo "[rock5b-power] Activated Full Performance Profile (all 8 cores unlocked up to 2.40 GHz)"
+else
+    if [[ -f "$FLAG" ]]; then
+        echo "Current profile: 5V C2C Safe Mode (run 'rock5b-power full' when on 30W/60W PD charger)"
+    else
+        echo "Current profile: Full Performance Mode"
+    fi
+    for p in /sys/devices/system/cpu/cpufreq/policy*; do
+        [[ -d "$p" ]] || continue
+        echo "  $(basename "$p"): gov=$(cat "$p/scaling_governor") cur=$(cat "$p/scaling_cur_freq") max=$(cat "$p/scaling_max_freq")"
+    done
+fi

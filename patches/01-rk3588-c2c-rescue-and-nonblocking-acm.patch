@@ -1,0 +1,129 @@
+diff --git a/arch/arm/dts/rk3588-rock-5b-u-boot.dtsi b/arch/arm/dts/rk3588-rock-5b-u-boot.dtsi
+index ddc17734..bfe2eefc 100644
+--- a/arch/arm/dts/rk3588-rock-5b-u-boot.dtsi
++++ b/arch/arm/dts/rk3588-rock-5b-u-boot.dtsi
+@@ -9,7 +9,7 @@
+ / {
+ 	leds {
+ 		led_rgb_b {
+-			default-state = "on";
++			default-state = "off";
+ 		};
+ 	};
+ };
+@@ -36,6 +36,23 @@
+ 	};
+ };
+ 
++&u2phy0 {
++	status = "okay";
++};
++
++&u2phy0_otg {
++	status = "okay";
++};
++
+ &usbc0 {
++	status = "disabled";
++};
++
++&usb_host0_xhci {
++	/delete-property/ usb-role-switch;
++	dr_mode = "peripheral";
++	maximum-speed = "high-speed";
++	phys = <&u2phy0_otg>;
++	phy-names = "usb2-phy";
+ 	status = "okay";
+ };
+diff --git a/disk/part_efi.c b/disk/part_efi.c
+index d8b17ec2..4c8d27e6 100644
+--- a/disk/part_efi.c
++++ b/disk/part_efi.c
+@@ -327,10 +327,16 @@ static int __maybe_unused part_get_info_efi(struct blk_desc *desc, int part,
+ static int part_test_efi(struct blk_desc *desc)
+ {
+ 	ALLOC_CACHE_ALIGN_BUFFER_PAD(legacy_mbr, legacymbr, 1, desc->blksz);
++	ALLOC_CACHE_ALIGN_BUFFER_PAD(gpt_header, gpt_h, 1, desc->blksz);
+ 
+ 	/* Read legacy MBR from block 0 and validate it */
+ 	if ((blk_dread(desc, 0, 1, (ulong *)legacymbr) != 1)
+ 		|| (is_pmbr_valid(legacymbr) != 1)) {
++		/* Fallback: check backup GPT header at end of disk if block 0 is unreadable */
++		if (desc->lba > 1 &&
++		    blk_dread(desc, desc->lba - 1, 1, (ulong *)gpt_h) == 1 &&
++		    le64_to_cpu(gpt_h->signature) == GPT_HEADER_SIGNATURE_UBOOT)
++			return 0;
+ 		/*
+ 		 * TegraPT is compatible with EFI part, but it
+ 		 * cannot pass the Protective MBR check. Skip it
+@@ -1053,7 +1059,9 @@ static int is_gpt_valid(struct blk_desc *desc, u64 lba, gpt_header *pgpt_head,
+ 	/* Read MBR Header from device */
+ 	if (blk_dread(desc, 0, 1, (ulong *)mbr) != 1) {
+ 		log_debug("Can't read MBR header\n");
+-		return 0;
++		if (lba == GPT_PRIMARY_PARTITION_TABLE_LBA)
++			return 0;
++		memset(mbr, 0, sizeof(*mbr));
+ 	}
+ 
+ 	/* Read GPT Header from device */
+diff --git a/drivers/usb/gadget/f_acm.c b/drivers/usb/gadget/f_acm.c
+index b6c11d97..15f31009 100644
+--- a/drivers/usb/gadget/f_acm.c
++++ b/drivers/usb/gadget/f_acm.c
+@@ -651,11 +651,17 @@ static int acm_stdio_start(struct stdio_dev *dev)
+ 	else
+ 		return -ENODEV;
+ 
+-	while (!acm_connected(dev)) {
+-		if (ctrlc())
+-			return -ECANCELED;
++	{
++		ulong start = get_timer(0);
+ 
+-		schedule();
++		while (!acm_connected(dev)) {
++			if (ctrlc())
++				return -ECANCELED;
++			if (get_timer(start) > 1500)
++				break;
++
++			schedule();
++		}
+ 	}
+ 
+ 	return 0;
+diff --git a/drivers/usb/gadget/f_mass_storage.c b/drivers/usb/gadget/f_mass_storage.c
+index 71dc58da..a30ace56 100644
+--- a/drivers/usb/gadget/f_mass_storage.c
++++ b/drivers/usb/gadget/f_mass_storage.c
+@@ -767,8 +767,6 @@ static int do_read(struct fsg_common *common)
+ 				      lldiv(file_offset, curlun->blksize),
+ 				      lldiv(amount, curlun->blksize),
+ 				      (char __user *)bh->buf);
+-		if (!rc)
+-			return -EIO;
+ 
+ 		nread = rc * curlun->blksize;
+ 
+@@ -2488,6 +2486,7 @@ static struct fsg_common *fsg_common_init(struct fsg_common *common,
+ 
+ 	for (i = 0; i < nluns; i++) {
+ 		common->luns[i].removable = 1;
++		common->luns[i].initially_ro = 1;
+ 
+ 		rc = fsg_lun_open(&common->luns[i], ums[i].num_sectors, ums->block_dev.blksz, "");
+ 		if (rc)
+diff --git a/drivers/usb/gadget/storage_common.c b/drivers/usb/gadget/storage_common.c
+index 7e4b542f..112a3823 100644
+--- a/drivers/usb/gadget/storage_common.c
++++ b/drivers/usb/gadget/storage_common.c
+@@ -574,7 +574,7 @@ static int fsg_lun_open(struct fsg_lun *curlun, unsigned int num_sectors,
+ 	ro = curlun->initially_ro;
+ 
+ 	curlun->ro = ro;
+-	curlun->file_length = num_sectors * sector_size;
++	curlun->file_length = (loff_t)num_sectors * sector_size;
+ 	curlun->num_sectors = num_sectors;
+ 	curlun->blksize = sector_size;
+ 	curlun->blkbits = order_base_2(sector_size >> 9) + 9;

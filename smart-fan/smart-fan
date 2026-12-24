@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+import json
+import sys
+import time
+from pathlib import Path
+
+STATUS = Path("/run/smart-fan-status.json")
+OVERRIDE = Path("/tmp/pwm-fan-override.json")
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+if cmd == "status":
+    if not STATUS.exists():
+        print("smart-fan daemon status not available yet (/run/smart-fan-status.json)")
+        sys.exit(1)
+    s = json.loads(STATUS.read_text(encoding="utf-8"))
+    print(f"=== ROCK 5B Smart PWM Fan ({s['mode'].upper()}) ===")
+    print(f"  Fan Speed   : {s['duty_pct']}% (PWM {s['pwm']}/255, target {s['target_duty_pct']}%)")
+    print(f"  SoC Max     : {s['soc_max_c']} C  {s['soc_sensors']}")
+    print(f"  NVMe Max    : {s['nvme_max_c']} C (equiv {s['nvme_equiv_c']} C)  {s['nvme_sensors']}")
+    print(f"  Trend dT/dt : {s['dt_c_per_s']:+.2f} C/s (pre-boost +{s['lead_boost_c']} C -> eff {s['effective_c']} C)")
+    if s["mode"] == "manual":
+        print(f"  Override    : {s['override_remain_sec']}s remaining")
+elif cmd == "set" and len(sys.argv) >= 3:
+    duty = max(0, min(100, int(sys.argv[2])))
+    dur = int(sys.argv[3]) if len(sys.argv) >= 4 else 300
+    OVERRIDE.write_text(
+        json.dumps(
+            {
+                "mode": "manual",
+                "duty_percent": duty,
+                "until_epoch": int(time.time()) + dur,
+            }
+        ),
+        encoding="utf-8",
+    )
+    print(f"Set manual fan speed to {duty}% for {dur}s")
+elif cmd == "auto":
+    OVERRIDE.unlink(missing_ok=True)
+    print("Restored automatic smart fan control")
+else:
+    print("Usage: smart-fan [status | set <0-100> [seconds] | auto]")
+    sys.exit(1)

@@ -1,0 +1,13 @@
+[Unit]
+Description=ROCK 5B USB-C Composite Serial (ttyGS0) + NCM Ethernet (usb0)
+After=systemd-modules-load.service local-fs.target
+Before=network-online.target getty.target
+Wants=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/rock5b-usb-gadget.sh
+
+[Install]
+WantedBy=multi-user.target

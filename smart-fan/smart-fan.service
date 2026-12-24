@@ -1,0 +1,13 @@
+[Unit]
+Description=ROCK 5B Smart Multi-Sensor (SoC + NVMe) Smooth PWM Fan Controller
+After=systemd-modules-load.service local-fs.target
+
+[Service]
+Type=simple
+ExecStartPre=-/sbin/modprobe pwm_fan
+ExecStart=/usr/bin/python3 /usr/local/sbin/smart-fan-daemon.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

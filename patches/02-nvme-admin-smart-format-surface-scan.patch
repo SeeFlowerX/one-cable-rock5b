@@ -1,0 +1,806 @@
+diff --git a/cmd/nvme.c b/cmd/nvme.c
+index f2c9acba..6f3840ed 100644
+--- a/cmd/nvme.c
++++ b/cmd/nvme.c
+@@ -8,6 +8,7 @@
+ #include <command.h>
+ #include <dm.h>
+ #include <nvme.h>
++#include <vsprintf.h>
+ 
+ static int nvme_curr_dev;
+ 
+@@ -16,7 +17,7 @@ static int do_nvme(struct cmd_tbl *cmdtp, int flag, int argc,
+ {
+ 	int ret;
+ 
+-	if (argc == 2) {
++	if (argc >= 2) {
+ 		if (strncmp(argv[1], "scan", 4) == 0) {
+ 			ret = nvme_scan_namespace();
+ 			if (ret)
+@@ -36,6 +37,78 @@ static int do_nvme(struct cmd_tbl *cmdtp, int flag, int argc,
+ 
+ 			return ret;
+ 		}
++		if (strcmp(argv[1], "smart") == 0) {
++			struct udevice *udev;
++
++			ret = blk_get_device(UCLASS_NVME, nvme_curr_dev,
++					     &udev);
++			if (ret < 0)
++				return CMD_RET_FAILURE;
++
++			return nvme_print_smart(udev) ? CMD_RET_FAILURE : 0;
++		}
++		if (strcmp(argv[1], "format") == 0) {
++			struct udevice *udev;
++			int ses = 1;
++			u32 nsid = 0;
++			int lbaf = -1;
++
++			if (argc >= 3)
++				ses = (int)dectoul(argv[2], NULL);
++			if (argc >= 4)
++				nsid = (u32)hextoul(argv[3], NULL);
++			if (argc >= 5)
++				lbaf = (int)dectoul(argv[4], NULL);
++
++			ret = blk_get_device(UCLASS_NVME, nvme_curr_dev,
++					     &udev);
++			if (ret < 0)
++				return CMD_RET_FAILURE;
++
++			return nvme_format_nvm(udev, ses, nsid, lbaf) ?
++			       CMD_RET_FAILURE : 0;
++		}
++		if (strcmp(argv[1], "sanitize") == 0) {
++			struct udevice *udev;
++			int sanact = 2;
++
++			if (argc >= 3)
++				sanact = (int)dectoul(argv[2], NULL);
++
++			ret = blk_get_device(UCLASS_NVME, nvme_curr_dev,
++					     &udev);
++			if (ret < 0)
++				return CMD_RET_FAILURE;
++
++			return nvme_sanitize_nvm(udev, sanact) ?
++			       CMD_RET_FAILURE : 0;
++		}
++		if (strcmp(argv[1], "check") == 0) {
++			struct udevice *udev;
++			int samples = 500;
++
++			if (argc >= 3)
++				samples = (int)dectoul(argv[2], NULL);
++
++			ret = blk_get_device(UCLASS_NVME, nvme_curr_dev,
++					     &udev);
++			if (ret < 0)
++				return CMD_RET_FAILURE;
++
++			return nvme_surface_check(udev, samples) ?
++			       CMD_RET_FAILURE : 0;
++		}
++		if (strcmp(argv[1], "wrtest") == 0) {
++			struct udevice *udev;
++
++			ret = blk_get_device(UCLASS_NVME, nvme_curr_dev,
++					     &udev);
++			if (ret < 0)
++				return CMD_RET_FAILURE;
++
++			return nvme_write_verify_test(udev) ?
++			       CMD_RET_FAILURE : 0;
++		}
+ 	}
+ 
+ 	return blk_common_cmd(argc, argv, UCLASS_NVME, &nvme_curr_dev);
+@@ -46,6 +119,11 @@ U_BOOT_CMD(
+ 	"NVM Express sub-system",
+ 	"scan - scan NVMe devices\n"
+ 	"nvme detail - show details of current NVMe device\n"
++	"nvme smart - show NVMe SMART/Health and Error logs\n"
++	"nvme format [ses] [nsid_hex] [lbaf] - Format NVM (ses: 0=none, 1=user_erase, 2=crypto)\n"
++	"nvme sanitize [sanact] - Sanitize NVM (2=block_erase, 3=overwrite, 4=crypto)\n"
++	"nvme check [samples] - check hotspots + uniform surface read scan\n"
++	"nvme wrtest - write/flush/verify/zero-wipe test across 38 regions\n"
+ 	"nvme info - show all available NVMe devices\n"
+ 	"nvme device [dev] - show or set current NVMe device\n"
+ 	"nvme part [dev] - print partition table of one or all NVMe devices\n"
+diff --git a/drivers/nvme/nvme.c b/drivers/nvme/nvme.c
+index 147a1041..000cc267 100644
+--- a/drivers/nvme/nvme.c
++++ b/drivers/nvme/nvme.c
+@@ -178,6 +178,9 @@ static void nvme_submit_cmd(struct nvme_queue *nvmeq, struct nvme_command *cmd)
+ 	nvmeq->sq_tail = tail;
+ }
+ 
++static int nvme_quiet_err;
++static u16 nvme_last_status;
++
+ static int nvme_submit_sync_cmd(struct nvme_queue *nvmeq,
+ 				struct nvme_command *cmd,
+ 				u32 *result, unsigned timeout)
+@@ -187,19 +190,36 @@ static int nvme_submit_sync_cmd(struct nvme_queue *nvmeq,
+ 	u16 phase = nvmeq->cq_phase;
+ 	u16 status;
+ 	ulong start_time;
+-	ulong timeout_us = timeout * 100000;
++	ulong last_report;
++	ulong timeout_us = (ulong)timeout * 100000UL;
+ 
++	nvme_last_status = 0;
+ 	cmd->common.command_id = nvme_get_cmd_id();
+ 	nvme_submit_cmd(nvmeq, cmd);
+ 
+ 	start_time = timer_get_us();
++	last_report = start_time;
+ 
+ 	for (;;) {
++		ulong now;
++
+ 		status = nvme_read_completion_status(nvmeq, head);
+ 		if ((status & 0x01) == phase)
+ 			break;
+-		if (timeout_us > 0 && (timer_get_us() - start_time)
+-		    >= timeout_us) {
++		now = timer_get_us();
++		if ((now - last_report) >= 2000000UL) {
++			u32 csts = readl(&nvmeq->dev->bar->csts);
++
++			printf("  [nvme wait %lus, CSTS=0x%x]\n",
++			       (now - start_time) / 1000000UL, csts);
++			last_report = now;
++			if (csts == 0xffffffffU || (csts & NVME_CSTS_CFS)) {
++				printf("ERROR: Controller fatal status CSTS=0x%x\n",
++				       csts);
++				return -EIO;
++			}
++		}
++		if (timeout_us > 0 && (now - start_time) >= timeout_us) {
+ 			pr_warn("nvme: cmd %#x timed out\n", cmd->common.command_id);
+ 			return -ETIMEDOUT;
+ 		}
+@@ -210,9 +230,11 @@ static int nvme_submit_sync_cmd(struct nvme_queue *nvmeq,
+ 		ops->complete_cmd(nvmeq, cmd);
+ 
+ 	status >>= 1;
++	nvme_last_status = status;
+ 	if (status) {
+-		printf("ERROR: status = %x, phase = %d, head = %d\n",
+-		       status, phase, head);
++		if (!nvme_quiet_err)
++			printf("ERROR: status = %x, phase = %d, head = %d\n",
++			       status, phase, head);
+ 		status = 0;
+ 		if (++head == nvmeq->q_depth) {
+ 			head = 0;
+@@ -965,3 +987,610 @@ int nvme_shutdown(struct udevice *udev)
+ 
+ 	return nvme_disable_ctrl(ndev);
+ }
++
++static u64 nvme_le64_bytes(const __u8 *p)
++{
++	u64 v = 0;
++	int i;
++
++	for (i = 7; i >= 0; i--)
++		v = (v << 8) | p[i];
++	return v;
++}
++
++static u32 nvme_le32_bytes(const __u8 *p)
++{
++	return (u32)p[0] | ((u32)p[1] << 8) |
++	       ((u32)p[2] << 16) | ((u32)p[3] << 24);
++}
++
++static u16 nvme_le16_bytes(const __u8 *p)
++{
++	return (u16)p[0] | ((u16)p[1] << 8);
++}
++
++static void nvme_print_u128(const char *label, const __u8 *p, const char *suffix)
++{
++	u64 lo = nvme_le64_bytes(p);
++	u64 hi = nvme_le64_bytes(p + 8);
++
++	if (hi)
++		printf("  %-34s: 0x%llx%016llx%s\n", label, hi, lo, suffix ? suffix : "");
++	else
++		printf("  %-34s: %llu%s\n", label, lo, suffix ? suffix : "");
++}
++
++int nvme_print_smart(struct udevice *udev)
++{
++	struct nvme_ns *ns = dev_get_priv(udev);
++	struct nvme_dev *dev = ns->dev;
++	void *buf;
++	struct nvme_id_ctrl *ctrl;
++	struct nvme_id_ns *idns;
++	struct nvme_smart_log *smart;
++	struct nvme_command c;
++	u16 temp_k;
++	u64 dur_lo, duw_lo;
++	int i, ret;
++
++	buf = memalign(dev->page_size, dev->page_size);
++	if (!buf)
++		return -ENOMEM;
++
++	memset(buf, 0, dev->page_size);
++	if (nvme_identify(dev, 0, 1, (dma_addr_t)(ulong)buf) == 0) {
++		u16 oacs, oncs;
++		u32 ver, sanicap;
++
++		ctrl = (struct nvme_id_ctrl *)buf;
++		oacs = le16_to_cpu(ctrl->oacs);
++		oncs = le16_to_cpu(ctrl->oncs);
++		ver = le32_to_cpu(ctrl->ver);
++		sanicap = nvme_le32_bytes(&ctrl->rsvd270[58]);
++
++		printf("=== NVMe Controller & Capabilities ===\n");
++		printf("  Model                             : %.40s\n", ctrl->mn);
++		printf("  Serial                            : %.20s\n", ctrl->sn);
++		printf("  Firmware Rev                      : %.8s\n", ctrl->fr);
++		printf("  PCI VID / SSVID                   : 0x%04x / 0x%04x\n",
++		       le16_to_cpu(ctrl->vid), le16_to_cpu(ctrl->ssvid));
++		printf("  NVMe Version                      : %u.%u.%u (0x%x)\n",
++		       (ver >> 16) & 0xffff, (ver >> 8) & 0xff, ver & 0xff, ver);
++		printf("  OACS                              : 0x%04x (Format NVM: %s)\n",
++		       oacs, (oacs & 0x02) ? "YES" : "NO");
++		printf("  ONCS                              : 0x%04x (DSM/TRIM: %s, WrZero: %s)\n",
++		       oncs, (oncs & 0x04) ? "YES" : "NO", (oncs & 0x08) ? "YES" : "NO");
++		printf("  FNA (Format NVM Attributes)       : 0x%02x (CryptoErase: %s)\n",
++		       ctrl->fna, (ctrl->fna & 0x04) ? "YES" : "NO");
++		printf("  SANICAP (Sanitize Capabilities)   : 0x%08x\n", sanicap);
++		printf("  VWC / LPA / ELPE                  : 0x%02x / 0x%02x / %u\n",
++		       ctrl->vwc, ctrl->lpa, ctrl->elpe);
++	}
++
++	memset(buf, 0, dev->page_size);
++	if (nvme_identify(dev, ns->ns_id, 0, (dma_addr_t)(ulong)buf) == 0) {
++		u64 nsze, ncap, nuse;
++		u8 flbas;
++		u32 bs;
++
++		idns = (struct nvme_id_ns *)buf;
++		nsze = le64_to_cpu(idns->nsze);
++		ncap = le64_to_cpu(idns->ncap);
++		nuse = le64_to_cpu(idns->nuse);
++		flbas = idns->flbas & NVME_NS_FLBAS_LBA_MASK;
++		bs = 1U << idns->lbaf[flbas].ds;
++		printf("=== NVMe Namespace %u ===\n", ns->ns_id);
++		printf("  NSZE (Total LBAs)                 : %llu (%llu MB)\n",
++		       nsze, (nsze * bs) / (1000000ULL));
++		printf("  NCAP (Capacity LBAs)              : %llu\n", ncap);
++		printf("  NUSE (Allocated/Mapped LBAs)      : %llu (%llu MiB)\n",
++		       nuse, (nuse * bs) >> 20);
++		printf("  Current LBA Format                : #%u (%u bytes/sector, NLBAF=%u, DLFEAT=0x%02x)\n",
++		       flbas, bs, idns->nlbaf, idns->rsvd33);
++	}
++
++	memset(buf, 0, dev->page_size);
++	flush_dcache_range((ulong)buf, (ulong)buf + dev->page_size);
++	memset(&c, 0, sizeof(c));
++	c.common.opcode = nvme_admin_get_log_page;
++	c.common.nsid = cpu_to_le32(0xffffffffU);
++	c.common.prp1 = cpu_to_le64((ulong)buf);
++	c.common.cdw10[0] = cpu_to_le32((127U << 16) | NVME_LOG_SMART);
++
++	ret = nvme_submit_admin_cmd(dev, &c, NULL);
++	if (ret) {
++		c.common.nsid = cpu_to_le32(ns->ns_id);
++		ret = nvme_submit_admin_cmd(dev, &c, NULL);
++	}
++	if (ret) {
++		printf("Failed to read SMART Log Page 0x02 (ret=%d, status=0x%x)\n",
++		       ret, nvme_last_status);
++		free(buf);
++		return ret;
++	}
++
++	nvme_invalidate_cache_aligned((uintptr_t)buf, sizeof(struct nvme_smart_log));
++	smart = (struct nvme_smart_log *)buf;
++	temp_k = nvme_le16_bytes(smart->temperature);
++	dur_lo = nvme_le64_bytes(smart->data_units_read);
++	duw_lo = nvme_le64_bytes(smart->data_units_written);
++
++	printf("=== NVMe SMART / Health Information (Log Page 0x02) ===\n");
++	printf("  Critical Warning                  : 0x%02x%s%s%s%s%s\n",
++	       smart->critical_warning,
++	       (smart->critical_warning & 0x01) ? " [SPARE_BELOW_THRESH]" : "",
++	       (smart->critical_warning & 0x02) ? " [TEMP_WARN]" : "",
++	       (smart->critical_warning & 0x04) ? " [MEDIA_DEGRADED]" : "",
++	       (smart->critical_warning & 0x08) ? " [READ_ONLY]" : "",
++	       (smart->critical_warning & 0x10) ? " [VOLATILE_MEM_FAIL]" : "");
++	printf("  Composite Temperature             : %d C (%u K)\n",
++	       (int)temp_k - 273, temp_k);
++	printf("  Available Spare                   : %u%%\n", smart->avail_spare);
++	printf("  Available Spare Threshold         : %u%%\n", smart->spare_thresh);
++	printf("  Percentage Used                   : %u%%\n", smart->percent_used);
++	printf("  Data Units Read                   : %llu (~%llu GB)\n",
++	       dur_lo, (dur_lo * 512ULL) / 1000000ULL);
++	printf("  Data Units Written                : %llu (~%llu GB)\n",
++	       duw_lo, (duw_lo * 512ULL) / 1000000ULL);
++	nvme_print_u128("Host Read Commands", smart->host_reads, "");
++	nvme_print_u128("Host Write Commands", smart->host_writes, "");
++	nvme_print_u128("Controller Busy Time", smart->ctrl_busy_time, " min");
++	nvme_print_u128("Power Cycles", smart->power_cycles, "");
++	nvme_print_u128("Power On Hours", smart->power_on_hours, " h");
++	nvme_print_u128("Unsafe Shutdowns", smart->unsafe_shutdowns, "");
++	nvme_print_u128("Media and Data Integrity Errors", smart->media_errors, "  <-- [0E]");
++	nvme_print_u128("Error Info Log Entries", smart->num_err_log_entries, "");
++	printf("  Warning / Critical Temp Time      : %u min / %u min\n",
++	       le32_to_cpu(smart->warning_temp_time),
++	       le32_to_cpu(smart->critical_comp_time));
++	for (i = 0; i < 8; i++) {
++		u16 ts = le16_to_cpu(smart->temp_sensor[i]);
++
++		if (ts)
++			printf("  Temperature Sensor %d              : %d C (%u K)\n",
++			       i + 1, (int)ts - 273, ts);
++	}
++
++	/* Read top 8 entries of Error Information Log (Log Page 0x01) */
++	memset(buf, 0, dev->page_size);
++	flush_dcache_range((ulong)buf, (ulong)buf + dev->page_size);
++	memset(&c, 0, sizeof(c));
++	c.common.opcode = nvme_admin_get_log_page;
++	c.common.nsid = cpu_to_le32(0xffffffffU);
++	c.common.prp1 = cpu_to_le64((ulong)buf);
++	c.common.cdw10[0] = cpu_to_le32((127U << 16) | NVME_LOG_ERROR);
++
++	nvme_quiet_err = 1;
++	ret = nvme_submit_admin_cmd(dev, &c, NULL);
++	nvme_quiet_err = 0;
++	if (!ret) {
++		const __u8 *eb = (const __u8 *)buf;
++		int printed = 0;
++
++		nvme_invalidate_cache_aligned((uintptr_t)buf, 512);
++		printf("=== Recent NVMe Error Information Log (Log Page 0x01) ===\n");
++		for (i = 0; i < 8; i++) {
++			const __u8 *e = eb + i * 64;
++			u64 ecnt = nvme_le64_bytes(e);
++			u16 sqid = nvme_le16_bytes(e + 8);
++			u16 cid = nvme_le16_bytes(e + 10);
++			u16 st = nvme_le16_bytes(e + 12) >> 1;
++			u64 elba = nvme_le64_bytes(e + 16);
++			u32 ens = nvme_le32_bytes(e + 24);
++
++			if (!ecnt)
++				continue;
++			printf("  [%d] ErrCnt=%llu SQ=%u CID=%u Status=0x%04x NS=%u LBA=%llu (0x%llx)\n",
++			       i, ecnt, sqid, cid, st, ens, elba, elba);
++			printed++;
++		}
++		if (!printed)
++			printf("  (No active entries in Error Log Page 0x01)\n");
++	}
++
++	free(buf);
++	return 0;
++}
++
++int nvme_format_nvm(struct udevice *udev, int ses, u32 nsid_arg, int lbaf_arg)
++{
++	struct nvme_ns *ns = dev_get_priv(udev);
++	struct blk_desc *desc = dev_get_uclass_plat(udev);
++	struct nvme_dev *dev = ns->dev;
++	struct nvme_id_ctrl *ctrl;
++	struct nvme_id_ns *idns;
++	struct nvme_command c;
++	u32 target_nsid, cdw10;
++	int lbaf, ret;
++	ulong t0, elapsed_ms;
++
++	ctrl = memalign(dev->page_size, dev->page_size);
++	if (!ctrl)
++		return -ENOMEM;
++	idns = memalign(dev->page_size, dev->page_size);
++	if (!idns) {
++		free(ctrl);
++		return -ENOMEM;
++	}
++
++	if (nvme_identify(dev, 0, 1, (dma_addr_t)(ulong)ctrl)) {
++		printf("Failed to identify controller before format\n");
++		free(idns);
++		free(ctrl);
++		return -EIO;
++	}
++
++	lbaf = (lbaf_arg >= 0) ? (lbaf_arg & 0xf) : (ns->flbas & 0xf);
++	if (nsid_arg != 0) {
++		target_nsid = nsid_arg;
++	} else if ((ses && (ctrl->fna & 0x02)) || (!ses && (ctrl->fna & 0x01))) {
++		target_nsid = 0xffffffffU;
++	} else {
++		target_nsid = ns->ns_id;
++	}
++
++	cdw10 = ((u32)(ses & 0x7) << 9) | (u32)(lbaf & 0xf);
++	printf("=== Executing NVMe Format NVM (Admin Opcode 0x80) ===\n");
++	printf("  Controller FNA=0x%02x, OACS=0x%04x\n",
++	       ctrl->fna, le16_to_cpu(ctrl->oacs));
++	printf("  Target NSID=0x%x, SES=%d (%s), LBAF=%d, CDW10=0x%08x\n",
++	       target_nsid, ses,
++	       ses == 2 ? "Cryptographic Erase" :
++	       (ses == 1 ? "User Data Erase" : "No Secure Erase / FTL Reset"),
++	       lbaf, cdw10);
++
++	memset(&c, 0, sizeof(c));
++	c.format.opcode = nvme_admin_format_nvm;
++	c.format.nsid = cpu_to_le32(target_nsid);
++	c.format.cdw10 = cpu_to_le32(cdw10);
++
++	t0 = timer_get_us();
++	ret = nvme_submit_sync_cmd(dev->queues[NVME_ADMIN_Q], &c, NULL, 6000);
++	elapsed_ms = (timer_get_us() - t0) / 1000UL;
++
++	if (ret) {
++		printf("Format NVM FAILED after %lu ms! ret=%d, status=0x%04x (SCT=%u, SC=0x%02x, DNR=%u)\n",
++		       elapsed_ms, ret, nvme_last_status,
++		       (nvme_last_status >> 8) & 0x7,
++		       nvme_last_status & 0xff,
++		       (nvme_last_status >> 14) & 0x1);
++		free(idns);
++		free(ctrl);
++		return ret;
++	}
++
++	printf("Format NVM SUCCEEDED in %lu ms!\n", elapsed_ms);
++
++	memset(idns, 0, dev->page_size);
++	if (nvme_identify(dev, ns->ns_id, 0, (dma_addr_t)(ulong)idns) == 0) {
++		u8 flbas = idns->flbas & NVME_NS_FLBAS_LBA_MASK;
++
++		ns->flbas = flbas;
++		ns->lba_shift = idns->lbaf[flbas].ds;
++		desc->lba = le64_to_cpu(idns->nsze);
++		desc->log2blksz = ns->lba_shift;
++		desc->blksz = 1UL << ns->lba_shift;
++		printf("  Re-identified NS %u: NSZE=%llu, NCAP=%llu, NUSE=%llu, blksz=%lu\n",
++		       ns->ns_id,
++		       (unsigned long long)le64_to_cpu(idns->nsze),
++		       (unsigned long long)le64_to_cpu(idns->ncap),
++		       (unsigned long long)le64_to_cpu(idns->nuse),
++		       desc->blksz);
++	}
++
++	free(idns);
++	free(ctrl);
++	return 0;
++}
++
++int nvme_sanitize_nvm(struct udevice *udev, int sanact)
++{
++	struct nvme_ns *ns = dev_get_priv(udev);
++	struct nvme_dev *dev = ns->dev;
++	struct nvme_command c;
++	int ret;
++	ulong t0, elapsed_ms;
++
++	memset(&c, 0, sizeof(c));
++	c.common.opcode = 0x84; /* nvme_admin_sanitize_nvm */
++	c.common.cdw10[0] = cpu_to_le32(sanact & 0x7);
++
++	printf("Submitting NVMe Sanitize (Opcode 0x84, SANACT=%d)...\n", sanact);
++	t0 = timer_get_us();
++	ret = nvme_submit_sync_cmd(dev->queues[NVME_ADMIN_Q], &c, NULL, 6000);
++	elapsed_ms = (timer_get_us() - t0) / 1000UL;
++	if (ret) {
++		printf("Sanitize FAILED after %lu ms: ret=%d, status=0x%04x\n",
++		       elapsed_ms, ret, nvme_last_status);
++		return ret;
++	}
++	printf("Sanitize command accepted in %lu ms (check SMART/SPROG if background).\n",
++	       elapsed_ms);
++	return 0;
++}
++
++static int nvme_io_flush(struct nvme_ns *ns)
++{
++	struct nvme_command c;
++
++	memset(&c, 0, sizeof(c));
++	c.common.opcode = nvme_cmd_flush;
++	c.common.nsid = cpu_to_le32(ns->ns_id);
++	return nvme_submit_sync_cmd(ns->dev->queues[NVME_IO_Q], &c, NULL, 100);
++}
++
++int nvme_surface_check(struct udevice *udev, int samples)
++{
++	struct nvme_ns *ns = dev_get_priv(udev);
++	struct blk_desc *desc = dev_get_uclass_plat(udev);
++	struct nvme_dev *dev = ns->dev;
++	const lbaint_t chunk = 64;
++	size_t bytes = chunk * desc->blksz;
++	__u8 *buf;
++	struct {
++		const char *name;
++		u64 lba;
++	} hotspots[8];
++	int i;
++	int b_lt1 = 0, b_lt5 = 0, b_lt50 = 0, b_lt500 = 0, b_ge500 = 0, b_err = 0;
++	char grid[128];
++	int grid_n;
++	ulong scan_t0;
++
++	if (samples <= 0)
++		samples = 500;
++	if (samples > 5000)
++		samples = 5000;
++	if (desc->lba <= chunk)
++		return -EINVAL;
++
++	buf = memalign(dev->page_size, bytes);
++	if (!buf)
++		return -ENOMEM;
++
++	hotspots[0].name = "Primary GPT (LBA 0..63)";
++	hotspots[0].lba = 0;
++	hotspots[1].name = "Post-GPT (LBA 64..127)";
++	hotspots[1].lba = 64;
++	hotspots[2].name = "/boot start (0x8000)";
++	hotspots[2].lba = 32768ULL;
++	hotspots[3].name = "rootfs superblock (0x108000)";
++	hotspots[3].lba = 1081344ULL;
++	hotspots[4].name = "rootfs FlexBG0 bad (0x10b000)";
++	hotspots[4].lba = 1093632ULL;
++	hotspots[5].name = "rootfs BG887 bad (233608176)";
++	hotspots[5].lba = 233608176ULL;
++	hotspots[6].name = "Mid-disk 512GB (1000000000)";
++	hotspots[6].lba = 1000000000ULL;
++	hotspots[7].name = "Backup GPT (End of disk)";
++	hotspots[7].lba = (u64)desc->lba - chunk;
++
++	printf("=== [1/2] Hotspot Read Check (64 sectors = %zu bytes each) ===\n", bytes);
++	nvme_quiet_err = 1;
++	for (i = 0; i < 8; i++) {
++		ulong t0, dt;
++		ulong got;
++
++		if (hotspots[i].lba + chunk > (u64)desc->lba)
++			continue;
++		memset(buf, 0xaa, bytes);
++		t0 = timer_get_us();
++		got = nvme_blk_rw(udev, (lbaint_t)hotspots[i].lba, chunk, buf, true);
++		dt = timer_get_us() - t0;
++		if (got == chunk) {
++			printf("  [OK ] %-29s LBA %-11llu (%6lu us) head: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			       hotspots[i].name, hotspots[i].lba, dt,
++			       buf[0], buf[1], buf[2], buf[3],
++			       buf[4], buf[5], buf[6], buf[7]);
++		} else {
++			printf("  [ERR] %-29s LBA %-11llu (%6lu us) status=0x%04x\n",
++			       hotspots[i].name, hotspots[i].lba, dt, nvme_last_status);
++		}
++	}
++
++	printf("=== [2/2] Uniform Full-Disk Surface Read Scan (%d points across %llu LBAs) ===\n",
++	       samples, (unsigned long long)desc->lba);
++	grid_n = (samples <= 100) ? samples : 100;
++	memset(grid, '.', sizeof(grid));
++
++	scan_t0 = timer_get_us();
++	for (i = 0; i < samples; i++) {
++		u64 lba = ((u64)(desc->lba - chunk) * (u64)i) / (u64)(samples > 1 ? samples - 1 : 1);
++		ulong t0, dt, got;
++		int gidx = (i * grid_n) / samples;
++		char sym = '.';
++
++		lba &= ~7ULL;
++		if (lba + chunk > (u64)desc->lba)
++			lba = (u64)desc->lba - chunk;
++
++		t0 = timer_get_us();
++		got = nvme_blk_rw(udev, (lbaint_t)lba, chunk, buf, true);
++		dt = timer_get_us() - t0;
++
++		if (got != chunk) {
++			b_err++;
++			sym = 'X';
++			if (b_err <= 25) {
++				printf("  [READ ERR #%d] pt=%d/%d LBA=%llu (~%llu GB) status=0x%04x (%lu us)\n",
++				       b_err, i, samples, lba,
++				       (lba * desc->blksz) / 1000000000ULL,
++				       nvme_last_status, dt);
++			}
++		} else if (dt < 1000UL) {
++			b_lt1++;
++		} else if (dt < 5000UL) {
++			b_lt5++;
++		} else if (dt < 50000UL) {
++			b_lt50++;
++			sym = 'o';
++		} else if (dt < 500000UL) {
++			b_lt500++;
++			sym = '!';
++		} else {
++			b_ge500++;
++			sym = '!';
++		}
++
++		if (sym == 'X' || (sym == '!' && grid[gidx] != 'X') ||
++		    (sym == 'o' && grid[gidx] == '.'))
++			grid[gidx] = sym;
++	}
++	nvme_quiet_err = 0;
++
++	printf("  Scan completed in %lu ms:\n", (timer_get_us() - scan_t0) / 1000UL);
++	printf("    < 1 ms    (Excellent) : %d\n", b_lt1);
++	printf("    1 - 5 ms  (Good)      : %d\n", b_lt5);
++	printf("    5 - 50 ms (Slow/Retry): %d\n", b_lt50);
++	printf("    50-500 ms (Severe)    : %d\n", b_lt500);
++	printf("    >= 500 ms (Timeout)   : %d\n", b_ge500);
++	printf("    ERR/UNCR  (Bad Block) : %d\n", b_err);
++	printf("  Surface Map (100 buckets, 0%% -> 100%%, '.'=OK 'o'=Slow '!'=Severe 'X'=ERR):\n  [");
++	for (i = 0; i < grid_n; i++) {
++		if (i == 50)
++			printf("]\n  [");
++		putc(grid[i]);
++	}
++	printf("]\n");
++
++	free(buf);
++	return b_err ? -EIO : 0;
++}
++
++int nvme_write_verify_test(struct udevice *udev)
++{
++	struct nvme_ns *ns = dev_get_priv(udev);
++	struct blk_desc *desc = dev_get_uclass_plat(udev);
++	struct nvme_dev *dev = ns->dev;
++	const lbaint_t chunk = 1024; /* 512 KiB per region @ 512B LBA */
++	size_t bytes = chunk * desc->blksz;
++	size_t words = bytes / sizeof(u32);
++	u32 *buf;
++	u64 regions[40];
++	u8 wrote_ok[40];
++	int nreg = 0;
++	int i, j;
++	int wr_ok = 0, wr_err = 0, rd_err = 0, cmp_err = 0, ver_ok = 0, wipe_err = 0;
++	const u64 fixed[6] = {
++		0ULL,
++		32768ULL,
++		1081344ULL,
++		1093632ULL,
++		233608176ULL,
++		(u64)desc->lba - chunk
++	};
++
++	if (desc->lba <= chunk * 64)
++		return -EINVAL;
++
++	buf = memalign(dev->page_size, bytes);
++	if (!buf)
++		return -ENOMEM;
++
++	for (i = 0; i < 6; i++) {
++		if (fixed[i] + chunk <= (u64)desc->lba)
++			regions[nreg++] = fixed[i];
++	}
++	for (i = 0; i < 32; i++) {
++		u64 start = 16384ULL;
++		u64 span = (u64)desc->lba - 32768ULL;
++		u64 cand = start + (span * (u64)i) / 31ULL;
++		bool clash = false;
++
++		cand &= ~2047ULL;
++		for (j = 0; j < nreg; j++) {
++			u64 diff = (cand > regions[j]) ? (cand - regions[j]) : (regions[j] - cand);
++
++			if (diff < (u64)chunk * 2ULL) {
++				clash = true;
++				break;
++			}
++		}
++		if (!clash && cand + chunk <= (u64)desc->lba && nreg < 40)
++			regions[nreg++] = cand;
++	}
++
++	printf("=== Non-Compressible NAND Write + Flush + Read-Verify + Zero-Wipe (%d x %zu KiB = %zu KiB) ===\n",
++	       nreg, bytes >> 10, (nreg * bytes) >> 10);
++
++	nvme_quiet_err = 1;
++	memset(wrote_ok, 0, sizeof(wrote_ok));
++
++	/* Pass 1: Write LBA-salted pseudo-random data */
++	for (i = 0; i < nreg; i++) {
++		u64 lba = regions[i];
++		size_t w;
++		ulong got;
++
++		for (w = 0; w < words; w++) {
++			u32 v = (u32)(lba ^ ((u64)w * 0x9e3779b9ULL) ^ 0xa55aa55aULL);
++
++			buf[w] = v;
++		}
++		got = nvme_blk_rw(udev, (lbaint_t)lba, chunk, buf, false);
++		if (got == chunk) {
++			wrote_ok[i] = 1;
++			wr_ok++;
++		} else {
++			wr_err++;
++			printf("  [WRITE ERR] reg #%d LBA=%llu status=0x%04x\n",
++			       i, lba, nvme_last_status);
++		}
++	}
++
++	if (nvme_io_flush(ns))
++		printf("  [WARN] NVMe Flush after Pass 1 returned status=0x%04x\n",
++		       nvme_last_status);
++
++	/* Pass 2: Read back from physical NAND and verify bit-for-bit */
++	for (i = 0; i < nreg; i++) {
++		u64 lba = regions[i];
++		size_t w;
++		ulong got;
++		bool bad_data = false;
++
++		if (!wrote_ok[i])
++			continue;
++		memset(buf, 0, bytes);
++		got = nvme_blk_rw(udev, (lbaint_t)lba, chunk, buf, true);
++		if (got != chunk) {
++			rd_err++;
++			printf("  [VERIFY READ ERR] reg #%d LBA=%llu status=0x%04x\n",
++			       i, lba, nvme_last_status);
++			continue;
++		}
++		for (w = 0; w < words; w++) {
++			u32 exp = (u32)(lba ^ ((u64)w * 0x9e3779b9ULL) ^ 0xa55aa55aULL);
++
++			if (buf[w] != exp) {
++				cmp_err++;
++				bad_data = true;
++				printf("  [DATA MISMATCH] reg #%d LBA=%llu word=%zu exp=0x%08x got=0x%08x\n",
++				       i, lba, w, exp, buf[w]);
++				break;
++			}
++		}
++		if (!bad_data)
++			ver_ok++;
++	}
++
++	/* Pass 3: Zero-wipe all tested regions + Flush so drive stays clean for RMA */
++	memset(buf, 0, bytes);
++	for (i = 0; i < nreg; i++) {
++		if (!wrote_ok[i])
++			continue;
++		if (nvme_blk_rw(udev, (lbaint_t)regions[i], chunk, buf, false) != chunk)
++			wipe_err++;
++	}
++	nvme_io_flush(ns);
++	nvme_quiet_err = 0;
++
++	printf("  Write-Verify Summary (%d regions, %zu KiB total):\n",
++	       nreg, (nreg * bytes) >> 10);
++	printf("    Write OK / Write ERR       : %d / %d\n", wr_ok, wr_err);
++	printf("    Verify OK / Read ERR       : %d / %d\n", ver_ok, rd_err);
++	printf("    Bit Mismatch / Zero-WipeERR: %d / %d\n", cmp_err, wipe_err);
++
++	free(buf);
++	return (wr_err || rd_err || cmp_err) ? -EIO : 0;
++}
+diff --git a/include/nvme.h b/include/nvme.h
+index 2cdf8ce3..907e6989 100644
+--- a/include/nvme.h
++++ b/include/nvme.h
+@@ -90,4 +90,10 @@ int nvme_print_info(struct udevice *udev);
+  */
+ int nvme_get_namespace_id(struct udevice *udev, u32 *ns_id, u8 *eui64);
+ 
++int nvme_print_smart(struct udevice *udev);
++int nvme_format_nvm(struct udevice *udev, int ses, u32 nsid_arg, int lbaf_arg);
++int nvme_sanitize_nvm(struct udevice *udev, int sanact);
++int nvme_surface_check(struct udevice *udev, int samples);
++int nvme_write_verify_test(struct udevice *udev);
++
+ #endif /* __NVME_H__ */

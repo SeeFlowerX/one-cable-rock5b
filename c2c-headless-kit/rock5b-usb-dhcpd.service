@@ -1,0 +1,12 @@
+[Unit]
+Description=Zero-Config Plug-and-Play DHCP Responder on usb0 (10.55.0.10/24, no gateway)
+After=rock5b-usb-gadget.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/usb0-dhcpd.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
