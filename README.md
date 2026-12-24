@@ -18,7 +18,7 @@
 | [`tools/uboot_console.py`](tools/uboot_console.py) | 免串口线 USB CDC ACM 交互客户端（内置 `DTR=True` 握手、CRC32 内存文件读写与 YMODEM 传输）。 |
 | [`tools/rkflash/`](tools/rkflash/) | 基于 `libusb-1.0` 的免 `sudo` 高速流式刷盘工具（支持 `xz -dc` 管道直刷、块级增量秒打补丁与 5 点扇区回读校验）。 |
 | [`tools/ext4_rescue/`](tools/ext4_rescue/README.md) | 当 `LBA 0` 与 `/` 顶层目录 Inode 均落入 `0E` (`0x2281`) 坏块时，基于 GDT 跳块扫描与 `..` 父指针反向重建整棵目录树并按 4KB 容错提取数据的纯 Python 工具。 |
-| [`c2c-headless-kit/`](c2c-headless-kit/) | **单根 C2C 线玩转无网线 ROCK 5B 套件**：自动修补 Linux 6.18+ DTB，开启 `CDC-ACM` 虚拟串口 + `CDC-NCM` 虚拟网卡，自带不抢宿主机 Wi-Fi 的零网关 DHCP 服务（插上任意 Mac / Win11 秒连 `ssh root@10.55.0.2`）与 `5V C2C <-> 60W 满血` 自动功耗切换。 |
+| [`c2c-headless-kit/`](c2c-headless-kit/) | **单根 C2C 线玩转无网线 ROCK 5B 套件**：自动修补 Linux 6.18+ DTB，开启 `CDC-ACM` 虚拟串口 + `CDC-NCM` 虚拟网卡，自带不抢宿主机 Wi-Fi 的零网关 DHCP 服务（插上任意 Mac / Win11 秒连 `ssh root@10.55.0.2`）、**借道宿主机局域网代理（Clash/Mihomo/Surge 等）的免配置外网共享 + 无 RTC 电池开机自动对时 + Tailscale 单线组网自适应**，以及 `5V C2C <-> 60W 满血` 自动功耗切换。 |
 | [`smart-fan/`](smart-fan/) | **SoC + NVMe 双温域融合无级智能风扇**：1Hz 采样、主动照顾无缓 NVMe 固态温度、`dT/dt` 升温导数预判、Hermite 无级平滑变速与 4 阶防涌流软启动（防止 5V C 口被风扇启动冲击拉垮）。 |
 | [`article/`](article/one-cable-save-rock5b.md) | 完整图文复盘长文与 5 张高清架构/盘面/曲线配图生成脚本。 |
 
@@ -52,16 +52,23 @@ sleep 4
 xz -dc Armbian_26.11_Rock-5b_current_6.18.img.xz | ./tools/rkflash/rkflash flash 7079985152
 ```
 
-### 场景 C：在已运行的 ROCK 5B 上安装单线直连套件与双温域智能风扇
+### 场景 C：在已运行的 ROCK 5B 上安装单线直连套件（含宿主机代理共享外网）与双温域智能风扇
 
 ```bash
-# 安装 C2C 虚拟串口 + 虚拟网卡 + 零网关自动 DHCP (重启后插电脑直接 ssh root@10.55.0.2)
-sudo ./c2c-headless-kit/install.sh
+# 安装 C2C 虚拟串口 + 虚拟网卡 + 零网关自动 DHCP + 宿主机代理共享外网探测
+# 默认自动探测宿主机 10.55.0.10 上的 7890 / 7897 / 10808 / 10809 端口（需在宿主机 Clash/Mihomo/Surge 开启“允许局域网连接 / Allow LAN”）
+# 若你的代理软件使用自定义端口，可通过 C2C_PROXY_PORTS 指定：
+sudo C2C_PROXY_PORTS="7890 7897 10808" ./c2c-headless-kit/install.sh
 
 # 安装 SoC + NVMe 双温域无级智能风扇
 sudo ./smart-fan/install.sh
 smart-fan status
 ```
+
+> **提示（配合宿主机代理软件无痛共享外网）**：无需折腾 macOS“互联网共享”或 Windows ICS（避免网段被强改或重启失效），只需打开电脑上代理客户端的 **“允许局域网连接（Allow LAN）”**，板子上的 `c2c-proxy-helper.sh` 会自动探测 `10.55.0.10:<端口>` 并完成三件事：
+> 1. **无 RTC 电池开机自动对时**：冷启动通过代理读取 HTTPS `Date:` 响应头秒级校准 UTC 时间（彻底解决无纽扣电池导致 `apt` 报 `InRelease is not valid yet` 证书未生效死锁）；
+> 2. **APT / Shell 自动挂代理**：通过 `Acquire::http/https::Proxy-Auto-Detect` 与 `/etc/profile.d` 实现插电脑 C2C 自动走宿主机代理、换插路由器网线自动切回 `DIRECT` 直连；
+> 3. **Tailscale 单线组网支持**：通过 `ExecStart` 包装脚本将动态探测到的代理注入 `tailscaled` 环境（绕过 `systemd` 先解析 `EnvironmentFile` 后执行 `ExecStartPre` 的经典陷阱），单根 C2C 线也能直接把板子挂入 Tailscale 异地虚拟局域网！
 
 ---
 

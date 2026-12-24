@@ -1,0 +1,12 @@
+[Unit]
+Description=ROCK 5B C2C HTTP Clock Sync (for RTC-less cold boot via host proxy)
+After=rock5b-usb-gadget.service rock5b-usb-dhcpd.service
+Wants=rock5b-usb-gadget.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/c2c-proxy-helper.sh timesync
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

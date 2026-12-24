@@ -280,7 +280,7 @@ FLASH_AND_VERIFY_SUCCESS (7079985152 bytes)
 
 镜像刷进去了，但好戏才刚刚到高潮：**ROCK 5B 板载没有 Wi-Fi 模块，我手边又没有网线、没有显示器，怎么连上去用？如果换一台 Windows 11 电脑插上这根 C2C 线，能不能也免装驱动直接一行命令 SSH 进去？**
 
-要实现这个“插线即工作站”的终极形态，必须连续跨过三道坎。
+要实现这个“插线即工作站”的终极形态，必须连续跨过四道坎。
 
 ![单根 C2C 线两大供电深坑破解与零网关跨平台直连架构](images/04_c2c_power_and_network.png)
 
@@ -361,6 +361,30 @@ fd7c00d0: 00000000
 - 电脑 Wi-Fi 正常刷网页看视频丝毫不受干扰；
 - 终端里直接敲 `ping 10.55.0.2`，延迟 **`0.84 ms`**；
 - 直接 `ssh root@10.55.0.2` 秒进系统，查看 `dmesg` 可以看到主线 **`panthor fb000000.gpu: [drm] Mali-G610 id 0xa867` (`Panthor 1.5.0`)** 已经完美就绪！
+
+---
+
+## 第四道坎：没有网线怎么让板子上外网装软件、挂 Tailscale？配合宿主机代理软件无痛破局
+
+局域网 SSH 通了，但板子自己要跑 `apt install`、`git clone`、拉 Docker 镜像甚至挂上 **Tailscale** 异地组网时，外网从哪来？
+
+传统做法是去开 macOS 的“互联网共享”或者 Windows 的“ICS 网络共享”，但实际用过都知道有多难受：不仅每次电脑重启经常失效、要在系统防火墙里改一堆参数，macOS 还会强制把网段改写成 `192.168.2.x`，而且板子访问 GitHub / Docker Hub 时还享受不到电脑上的分流加速。
+
+其实有一个**零宿主机配置、零 `sudo`、跨 Mac / Win11 通用**的绝佳方案——**直接借道宿主机上现成的代理类软件（如 Clash / Mihomo / Surge / Sing-box / V2Ray）**！
+
+只要在电脑的代理客户端里勾上 **“允许局域网连接（Allow LAN）”**（假设监听在常见的 `7890` 等端口，就会绑定到 `0.0.0.0:7890`），板子通过 C2C 虚拟网卡直接访问宿主机 `10.55.0.10:7890` 就能秒出外网！
+
+为了做到**“插电脑 C2C 自动走代理，拔下来插路由器网线自动变回直连”**的彻底无感体验，我们在 `c2c-headless-kit` 里内置了一套动态探测脚本 `c2c-proxy-helper.sh`，顺手填平了三个极其隐蔽的实战深坑：
+
+1. **深坑 A：板子没接纽扣电池（RTC），冷启动时间滞后导致 `apt` 证书全部报错！**
+   ROCK 5B 默认没有接 RTC 电池，断电重插后系统时间会退回到镜像打包那天（比如滞后二十多天），而单靠 HTTP 代理没法跑基于 UDP 123 端口的传统 NTP 对时。这时候一跑 `apt update`，就会满屏爆出：
+   `E: Release file for .../InRelease is not valid yet (invalid for another 27d ...)`
+   **解法**：我们加了一个开机自启服务 `rock5b-c2c-timesync.service`，检测到 `10.55.0.10:<代理端口>` 在线时，直接通过代理发一笔轻量 `HTTP HEAD` 请求并提取响应头里的标准 **`Date:`** 字段，0.1 秒内就能把板子的 UTC 系统时钟精准对齐！
+2. **深坑 B：让 `apt` 与终端命令在“有代理 / 无代理”之间自动无缝切换**
+   如果把代理死写进配置里，哪天脱离电脑独立跑就断网了。我们利用了 APT 原生隐藏神器 **`Acquire::http/https::Proxy-Auto-Detect`**，每次执行 `apt` 时花几毫秒探测一次 `10.55.0.10` 的代理端口：在线就输出 `http://10.55.0.10:7890`，不在线就输出 `DIRECT` 直连；同时在 `/etc/profile.d/c2c-profile-proxy.sh` 中为交互式终端动态注入 `http_proxy / https_proxy / ALL_PROXY`，`curl`、`git`、`pip`、`uv` 开箱即飞。
+3. **深坑 C：单根 C2C 线也能跑 `tailscaled`！绕开 `systemd` 环境变量加载顺序陷阱**
+   Tailscale 的守护进程 `tailscaled` 原生支持读取 `HTTP_PROXY` / `HTTPS_PROXY` 穿透受限网络连接到控制面与 DERP 中继。但要注意一个经典的 `systemd` 陷阱：**`systemd` 会在执行 `ExecStartPre` 之前就提前解析 `EnvironmentFile`**！如果你在 `ExecStartPre` 里探测代理写环境文件，`tailscaled` 进程实际拿到的环境变量会是空的（日志里会狂报 `bootstrapDNS ... network is unreachable`）。
+   **解法**：在 `/etc/systemd/system/tailscaled.service.d/c2c-proxy.conf` 中用轻量包装入口 `ExecStart=/usr/local/bin/c2c-proxy-helper.sh tailscaled-exec` 先完成宿主机代理端口探测并 `export HTTPS_PROXY=...`，最后直接 `exec /usr/sbin/tailscaled`——实测哪怕整块板子只有一根连在电脑上的 C2C 线，也能丝滑吐出登录链接并挂入 Tailscale 虚拟局域网！
 
 ---
 
